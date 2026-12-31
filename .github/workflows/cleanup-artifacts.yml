@@ -1,0 +1,165 @@
+name: Cleanup old Actions artifacts
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      keep_runs:
+        description: 'Latest successful artifact runs to keep per workflow'
+        required: true
+        default: '1'
+        type: number
+      dry_run:
+        description: 'List artifacts that would be deleted without deleting them'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cleanup-actions-artifacts-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete old artifacts, keeping the latest successful run per workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP_RUNS: ${{ inputs.keep_runs || '1' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+
+          repo="$GITHUB_REPOSITORY"
+          keep="$KEEP_RUNS"
+
+          if ! [[ "$keep" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::keep_runs must be a positive integer, got: $keep"
+            exit 1
+          fi
+
+          echo "Repository: $repo"
+          echo "Keep latest $keep successful artifact run(s) per workflow; dry_run=$DRY_RUN"
+
+          gh api --paginate "repos/$repo/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | [.id,.workflow_run.id,.created_at,.name] | @tsv' \
+            > artifacts.tsv
+
+          if [ ! -s artifacts.tsv ]; then
+            echo "No Actions artifacts found."
+            exit 0
+          fi
+
+          # The artifact API does not expose workflow_id/status/conclusion directly.
+          # Map run IDs through the runs API. Missing or unknown mappings are preserved.
+          gh api --paginate "repos/$repo/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id,.workflow_id,.status,.conclusion,.created_at] | @tsv' \
+            > workflow-runs.tsv || true
+
+          sort -k5,5r workflow-runs.tsv > workflow-runs.sorted.tsv
+
+          awk -F '\t' -v keep="$keep" '
+            NR==FNR {
+              run_id=$1
+              wf=$2
+              status=$3
+              conclusion=$4
+              created_at=$5
+
+              wf_of[run_id]=wf
+              status_of[run_id]=status
+              conclusion_of[run_id]=conclusion
+              run_created_of[run_id]=created_at
+
+              if (status == "queued" || status == "in_progress" || status == "waiting" ||
+                  status == "requested" || status == "pending") {
+                active_run[run_id]=1
+              }
+
+              if (status == "completed" && conclusion == "success") {
+                if (!(wf in success_count)) success_count[wf]=0
+                if (success_count[wf] < keep) {
+                  keep_run[run_id]=1
+                  success_count[wf]++
+                }
+                has_success[wf]=1
+              }
+
+              if (!(wf in latest_run)) latest_run[wf]=run_id
+              next
+            }
+
+            {
+              artifact_id=$1
+              run_id=$2
+              artifact_created_at=$3
+              name=$4
+
+              wf=wf_of[run_id]
+              if (wf == "") wf="unknown-run-" run_id
+              status=status_of[run_id]
+              if (status == "") status="unknown"
+              conclusion=conclusion_of[run_id]
+              if (conclusion == "") conclusion="unknown"
+              run_created_at=run_created_of[run_id]
+              if (run_created_at == "") run_created_at=artifact_created_at
+
+              print wf "\t" run_id "\t" artifact_id "\t" artifact_created_at "\t" name \
+                "\t" status "\t" conclusion "\t" run_created_at \
+                > "artifacts-with-workflow.tsv"
+
+              # Active, approval-pending, unknown, or unmapped runs are never deleted.
+              if (active_run[run_id]) next
+              if (status == "unknown" || conclusion == "action_required") next
+              if (wf ~ /^unknown-run-/) next
+
+              # Keep the latest successful run(s). If a workflow has no successful run
+              # in the available history, preserve its latest known run as a fallback.
+              if (keep_run[run_id]) next
+              if (!(wf in has_success) && latest_run[wf] == run_id) next
+
+              print artifact_id > "delete-ids.txt"
+            }
+          ' workflow-runs.sorted.tsv artifacts.tsv
+
+          total=$(wc -l < artifacts.tsv | tr -d ' ')
+          candidates=0
+          if [ -f delete-ids.txt ]; then
+            candidates=$(wc -l < delete-ids.txt | tr -d ' ')
+          fi
+          echo "Artifacts found: $total; deletion candidates: $candidates"
+
+          deleted=0
+          failed=0
+
+          if [ -f delete-ids.txt ]; then
+            while IFS= read -r artifact_id; do
+              [ -z "$artifact_id" ] && continue
+
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "[dry-run] would delete artifact $artifact_id"
+              else
+                if gh api -X DELETE "repos/$repo/actions/artifacts/$artifact_id" --silent; then
+                  echo "Deleted artifact $artifact_id"
+                  deleted=$((deleted + 1))
+                else
+                  echo "::warning::Failed to delete artifact $artifact_id"
+                  failed=$((failed + 1))
+                fi
+              fi
+            done < delete-ids.txt
+          fi
+
+          if [ "$DRY_RUN" != "true" ]; then
+            echo "Deleted: $deleted; failed: $failed"
+            if [ "$failed" -gt 0 ]; then
+              exit 1
+            fi
+          fi
